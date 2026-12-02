@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	prom "github.com/prometheus/common/model"
@@ -203,6 +204,20 @@ func WithCacheMaxPeriods(n int64) OptionsFunc {
 			return fmt.Errorf("CacheMaxPeriods must be a positive value")
 		}
 		o.cachingProcessorCfg.MaxPeriods = n
+		return nil
+	}
+}
+
+// WithScrapeInterval tells the timeseries cache how often UpdateMetrics is called.
+// When the interval is longer than a metric's period, each scrape fetches the whole
+// interval (rounded up to whole periods) instead of one period. Default is 0
+// (one period per scrape).
+func WithScrapeInterval(interval time.Duration) OptionsFunc {
+	return func(o *options) error {
+		if interval < 0 {
+			return fmt.Errorf("ScrapeInterval must not be negative")
+		}
+		o.cachingProcessorCfg.ScrapeInterval = interval
 		return nil
 	}
 }
