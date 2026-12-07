@@ -196,6 +196,9 @@ func TestCachingProcessor_LengthCoveringScrapeIntervalDeliversEveryPeriodOnce(t 
 		{"30m interval at 300s", 1800, 1800, 300},
 		{"60m interval at 300s", 3600, 3600, 300},
 		{"10m interval at 60s", 600, 600, 60},
+		// An interval that is not a whole number of periods: the length is rounded
+		// up, so scrapes overlap and the points already delivered are dropped.
+		{"7m interval at 300s", 420, 600, 300},
 		// A length of two periods on a metric scraped many times per period.
 		{"5m interval at 3600s with length 7200", 300, 7200, 3600},
 	}
