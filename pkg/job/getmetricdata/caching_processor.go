@@ -47,6 +47,12 @@ type CachingProcessorConfig struct {
 	// Default: 1
 	MinPeriods int64
 
+	// ColdStartLookback is how much further back than MinPeriods a cold start looks,
+	// rounded up to whole periods of each metric. Unlike MinPeriods it is the same
+	// length of time for every period.
+	// Default: 0
+	ColdStartLookback time.Duration
+
 	// MaxPeriods is the maximum number of periods the lookback window can grow to
 	// on cache hit. When a gap is detected the window expands from 1 period up to
 	// MaxPeriods * period, then stays capped there. This prevents excessively
@@ -228,10 +234,19 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 }
 
 // applyColdStartWindow sets the window for a metric with no cached state.
-// Uses MinPeriods lookback with a capped delay to fetch guaranteed-published data.
+// Uses MinPeriods plus ColdStartLookback with a capped delay to fetch guaranteed-published data.
 func (cp *CachingProcessor) applyColdStartWindow(req *model.CloudwatchData, period int64) {
-	req.GetMetricDataProcessingParams.Length = period * cp.config.MinPeriods
+	req.GetMetricDataProcessingParams.Length = period*cp.config.MinPeriods + cp.coldStartLookback(period)
 	req.GetMetricDataProcessingParams.Delay = effectiveDelay(period)
+}
+
+// coldStartLookback returns ColdStartLookback in seconds, rounded up to whole periods.
+func (cp *CachingProcessor) coldStartLookback(period int64) int64 {
+	if cp.config.ColdStartLookback <= 0 {
+		return 0
+	}
+	periodDuration := time.Duration(period) * time.Second
+	return int64((cp.config.ColdStartLookback+periodDuration-1)/periodDuration) * period
 }
 
 // applySteadyStateWindow sets a tight 1-period window with delay for normal operation.
