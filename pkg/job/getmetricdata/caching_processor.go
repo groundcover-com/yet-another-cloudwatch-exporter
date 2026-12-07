@@ -59,11 +59,6 @@ type CachingProcessorConfig struct {
 	// Callers typically pass a pointer to decimal.StaleNaN for VictoriaMetrics.
 	// Default: nil (no gap value emitted).
 	GapValue *float64
-
-	// ScrapeInterval is how often Run is called for the same series. When it is
-	// longer than a metric's period, each scrape has to cover the whole interval
-	// instead of one period. Default: 0 (one period per scrape).
-	ScrapeInterval time.Duration
 }
 
 // DefaultCachingProcessorConfig returns a CachingProcessorConfig with sensible defaults.
@@ -91,6 +86,7 @@ type requestMetadata struct {
 	statistic string
 	// coldStartFrom is the start of the cold-start window; zero when not a cold start.
 	coldStartFrom time.Time
+	cacheTTL      time.Duration
 }
 
 // CachingProcessor wraps an inner processor (typically getmetricdata.Processor) and adds
@@ -184,19 +180,13 @@ func effectiveDelay(periodSeconds int64) int64 {
 	}
 }
 
-// scrapeExtra returns how many seconds beyond one period a scrape has to cover:
-// the scrape interval rounded up to whole periods, minus one period.
-// It is 0 when the interval is at most one period.
-func (cp *CachingProcessor) scrapeExtra(period int64) int64 {
-	periodDuration := time.Duration(period) * time.Second
-	periods := int64((cp.config.ScrapeInterval + periodDuration - 1) / periodDuration)
-	return max(periods-1, 0) * period
-}
-
-// cacheTTL is CacheTTL stretched by the same amount as the gap-recovery cap,
-// so an entry still outlives the longest window we can ask for.
-func (cp *CachingProcessor) cacheTTL(period int64) time.Duration {
-	return CacheTTL(period) + time.Duration(2*cp.scrapeExtra(period))*time.Second
+// extraLength returns how many seconds beyond one period the configured length
+// asks for, rounded up to whole periods. It is 0 when length is at most one period.
+func extraLength(length, period int64) int64 {
+	if length <= period {
+		return 0
+	}
+	return (length+period-1)/period*period - period
 }
 
 // adjustRequestWindows sets the Length and Delay on each request based on cached state.
@@ -212,16 +202,19 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 
 		period := req.GetMetricDataProcessingParams.Period
 		statistic := req.GetMetricDataProcessingParams.Statistic
+		// Read the configured length here: the window functions below overwrite it.
+		extra := extraLength(req.GetMetricDataProcessingParams.Length, period)
 		key := BuildCacheKeyWithPrefix(cp.config.KeyPrefix, namespace, req.MetricName, req.Dimensions, statistic)
 
 		meta := requestMetadata{
 			cacheKey:  key,
 			period:    period,
 			statistic: statistic,
+			// Stretched like the gap-recovery cap, so an entry outlives the longest window.
+			cacheTTL: CacheTTL(period) + time.Duration(2*extra)*time.Second,
 		}
 		periodDuration := time.Duration(period) * time.Second
 		roundedNow := now.Truncate(periodDuration)
-		extra := cp.scrapeExtra(period)
 
 		cached, ok := cp.cache.Get(key)
 		if !ok {
@@ -258,7 +251,7 @@ func (cp *CachingProcessor) applyColdStartWindow(req *model.CloudwatchData, peri
 }
 
 // applySteadyStateWindow sets a tight window with delay for normal operation: one
-// period, plus extra when the scrape interval is longer than that.
+// period, plus extra when the configured length is longer than that.
 // The delay shifts the window into the past where CW has definitely published,
 // eliminating empty fetches and producing adjacent non-overlapping windows
 // between consecutive scrapes (zero dedup waste).
@@ -382,7 +375,7 @@ func (cp *CachingProcessor) updateCacheFromResult(result *model.CloudwatchData, 
 		cp.cache.Set(meta.cacheKey, TimeseriesCacheEntry{
 			LastTimestamp: newestTimestamp,
 			Interval:      meta.period,
-		}, cp.cacheTTL(meta.period))
+		}, meta.cacheTTL)
 	}
 }
 
@@ -411,5 +404,5 @@ func (cp *CachingProcessor) markEmptyColdStart(result *model.CloudwatchData, met
 		LastTimestamp: catchUpFrom,
 		Interval:      meta.period,
 		NoDataYet:     true,
-	}, cp.cacheTTL(meta.period))
+	}, meta.cacheTTL)
 }
