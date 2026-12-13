@@ -86,6 +86,7 @@ type requestMetadata struct {
 	statistic string
 	// coldStartFrom is the start of the cold-start window; zero when not a cold start.
 	coldStartFrom time.Time
+	cacheTTL      time.Duration
 }
 
 // CachingProcessor wraps an inner processor (typically getmetricdata.Processor) and adds
@@ -179,6 +180,15 @@ func effectiveDelay(periodSeconds int64) int64 {
 	}
 }
 
+// extraLength returns how many seconds beyond one period the configured length
+// asks for, rounded up to whole periods. It is 0 when length is at most one period.
+func extraLength(length, period int64) int64 {
+	if length <= period {
+		return 0
+	}
+	return (length+period-1)/period*period - period
+}
+
 // adjustRequestWindows sets the Length and Delay on each request based on cached state.
 // Returns metadata for post-processing.
 func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*model.CloudwatchData) map[*model.CloudwatchData]requestMetadata {
@@ -192,12 +202,16 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 
 		period := req.GetMetricDataProcessingParams.Period
 		statistic := req.GetMetricDataProcessingParams.Statistic
+		// Read the configured length here: the window functions below overwrite it.
+		extra := extraLength(req.GetMetricDataProcessingParams.Length, period)
 		key := BuildCacheKeyWithPrefix(cp.config.KeyPrefix, namespace, req.MetricName, req.Dimensions, statistic)
 
 		meta := requestMetadata{
 			cacheKey:  key,
 			period:    period,
 			statistic: statistic,
+			// Stretched like the gap-recovery cap, so an entry outlives the longest window.
+			cacheTTL: CacheTTL(period) + time.Duration(2*extra)*time.Second,
 		}
 		periodDuration := time.Duration(period) * time.Second
 		roundedNow := now.Truncate(periodDuration)
@@ -205,7 +219,7 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 		cached, ok := cp.cache.Get(key)
 		if !ok {
 			promutil.TimeseriesCacheMissCounter.Inc()
-			cp.applyColdStartWindow(req, period)
+			cp.applyColdStartWindow(req, period, extra)
 			p := req.GetMetricDataProcessingParams
 			meta.coldStartFrom = roundedNow.Add(-time.Duration(p.Delay+p.Length) * time.Second)
 			metadata[req] = meta
@@ -216,11 +230,13 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 		promutil.TimeseriesCacheHitCounter.Inc()
 
 		timeSinceSeconds := int64(roundedNow.Sub(cached.LastTimestamp).Seconds())
-		if timeSinceSeconds <= steadyStateThreshold(period) && !cached.NoDataYet {
-			cp.applySteadyStateWindow(req, period)
+		// No slack on top of extra: one more period here and a scrape that is a
+		// period late is treated as on time and skips a bucket.
+		if timeSinceSeconds <= steadyStateThreshold(period)+extra && !cached.NoDataYet {
+			cp.applySteadyStateWindow(req, period, extra)
 		} else {
 			maxPeriods := effectiveMaxPeriods(period)
-			cp.applyGapRecoveryWindow(req, namespace, period, timeSinceSeconds, period*maxPeriods, cached.NoDataYet)
+			cp.applyGapRecoveryWindow(req, namespace, period, timeSinceSeconds, period*maxPeriods+2*extra, cached.NoDataYet)
 		}
 	}
 
@@ -229,17 +245,18 @@ func (cp *CachingProcessor) adjustRequestWindows(namespace string, requests []*m
 
 // applyColdStartWindow sets the window for a metric with no cached state.
 // Uses MinPeriods lookback with a capped delay to fetch guaranteed-published data.
-func (cp *CachingProcessor) applyColdStartWindow(req *model.CloudwatchData, period int64) {
-	req.GetMetricDataProcessingParams.Length = period * cp.config.MinPeriods
+func (cp *CachingProcessor) applyColdStartWindow(req *model.CloudwatchData, period, extra int64) {
+	req.GetMetricDataProcessingParams.Length = period*cp.config.MinPeriods + extra
 	req.GetMetricDataProcessingParams.Delay = effectiveDelay(period)
 }
 
-// applySteadyStateWindow sets a tight 1-period window with delay for normal operation.
+// applySteadyStateWindow sets a tight window with delay for normal operation: one
+// period, plus extra when the configured length is longer than that.
 // The delay shifts the window into the past where CW has definitely published,
 // eliminating empty fetches and producing adjacent non-overlapping windows
 // between consecutive scrapes (zero dedup waste).
-func (cp *CachingProcessor) applySteadyStateWindow(req *model.CloudwatchData, period int64) {
-	req.GetMetricDataProcessingParams.Length = period
+func (cp *CachingProcessor) applySteadyStateWindow(req *model.CloudwatchData, period, extra int64) {
+	req.GetMetricDataProcessingParams.Length = period + extra
 	req.GetMetricDataProcessingParams.Delay = effectiveDelay(period)
 }
 
@@ -358,7 +375,7 @@ func (cp *CachingProcessor) updateCacheFromResult(result *model.CloudwatchData, 
 		cp.cache.Set(meta.cacheKey, TimeseriesCacheEntry{
 			LastTimestamp: newestTimestamp,
 			Interval:      meta.period,
-		}, CacheTTL(meta.period))
+		}, meta.cacheTTL)
 	}
 }
 
@@ -387,5 +404,5 @@ func (cp *CachingProcessor) markEmptyColdStart(result *model.CloudwatchData, met
 		LastTimestamp: catchUpFrom,
 		Interval:      meta.period,
 		NoDataYet:     true,
-	}, CacheTTL(meta.period))
+	}, meta.cacheTTL)
 }

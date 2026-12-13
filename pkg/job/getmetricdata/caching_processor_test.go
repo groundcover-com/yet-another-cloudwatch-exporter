@@ -535,7 +535,7 @@ func TestCachingProcessor_SmartLookback_SteadyState(t *testing.T) {
 					Dimensions:   []model.Dimension{{Name: "TestDim", Value: "test-val"}},
 					GetMetricDataProcessingParams: &model.GetMetricDataProcessingParams{
 						Period:    tc.period,
-						Length:    tc.period * 5, // Original length should be ignored
+						Length:    tc.period,
 						Delay:     0,
 						Statistic: "Average",
 					},
@@ -853,7 +853,7 @@ func TestCachingProcessor_SmartLookback_EfficiencyComparison(t *testing.T) {
 					Dimensions:   []model.Dimension{{Name: "Dim", Value: "val"}},
 					GetMetricDataProcessingParams: &model.GetMetricDataProcessingParams{
 						Period:    tc.period,
-						Length:    tc.period * 5,
+						Length:    tc.period,
 						Delay:     0,
 						Statistic: "Average",
 					},
