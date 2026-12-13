@@ -125,6 +125,24 @@ func TestCachingProcessor_ColdStartLookbackAddsWholePeriods(t *testing.T) {
 	}
 }
 
+// A length longer than the period and the lookback add up: the cold start asks for
+// the whole length, then the lookback on top of it.
+func TestCachingProcessor_ColdStartLookbackAddsToALengthLongerThanThePeriod(t *testing.T) {
+	cache := NewTimeseriesCache()
+	defer cache.Stop()
+	client := &lookbackClient{}
+	cp := newLookbackProcessor(client, cache, CachingProcessorConfig{MinPeriods: 1, MaxPeriods: 5, ColdStartLookback: testLookback})
+
+	request := queueRequest("orders", 300)
+	request.GetMetricDataProcessingParams.Length = 1800
+
+	_, err := cp.Run(context.Background(), "AWS/SQS", []*model.CloudwatchData{request})
+	require.NoError(t, err)
+	require.Len(t, client.calls, 1)
+
+	assert.Equal(t, 35*time.Minute, client.calls[0].end.Sub(client.calls[0].start))
+}
+
 // Once a series has a cache entry the lookback is over: the next scrape asks for one period.
 func TestCachingProcessor_ColdStartLookbackEndsAfterTheColdStart(t *testing.T) {
 	cache := NewTimeseriesCache()

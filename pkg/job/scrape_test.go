@@ -105,6 +105,102 @@ func TestScrapeAwsData_SameDimensionsAcrossScopesSharingOneCache(t *testing.T) {
 	}
 }
 
+// The cache writes the window it wants into every request it gets. Requests are
+// built from the job config on each scrape, so that window must not come back
+// as the configured length: one catch-up scrape would stretch every scrape after it.
+func TestScrapeAwsData_ConfiguredLengthIsReadFromJobConfigOnEveryScrape(t *testing.T) {
+	jobs := []struct {
+		Name    string
+		jobsCfg func(region string) model.JobsConfig
+	}{
+		{Name: "discovery job", jobsCfg: rdsDiscoveryJob},
+		{Name: "custom namespace job", jobsCfg: rdsCustomNamespaceJob},
+	}
+	for _, j := range jobs {
+		t.Run(j.Name, func(t *testing.T) {
+			jobsCfg := j.jobsCfg(consecutiveScrapesRegion)
+			for {
+				minute := time.Now().Truncate(time.Minute)
+				windows := consecutiveScrapeWindows(jobsCfg)
+				// A period boundary passing mid-way ages the cache entry by one more period.
+				if !time.Now().Truncate(time.Minute).Equal(minute) {
+					continue
+				}
+				// sharedClusterMetric: period 60, length 300. Cold start, on time, catch-up, on time.
+				assert.Equal(t, []time.Duration{5 * time.Minute, 5 * time.Minute, 18 * time.Minute, 5 * time.Minute}, windows)
+				return
+			}
+		})
+	}
+}
+
+const (
+	consecutiveScrapesAccount = "111111111111"
+	consecutiveScrapesRegion  = "region-a"
+)
+
+// consecutiveScrapeWindows scrapes one job config four times against one cache
+// and returns how long a window each scrape asked CloudWatch for. The processor
+// reads the wall clock, so time passing between scrapes is the cache entry
+// moving back: 5 minutes (on time), 25 minutes (late enough to catch up), 5 minutes.
+func consecutiveScrapeWindows(jobsCfg model.JobsConfig) []time.Duration {
+	cache := getmetricdata.NewTimeseriesCache()
+	defer cache.Stop()
+
+	cachingConfig := getmetricdata.DefaultCachingProcessorConfig()
+	cachingConfig.KeyPrefix = "integration-1"
+	key := getmetricdata.BuildCacheKeyWithPrefix(
+		cachingConfig.ForScope(consecutiveScrapesAccount, consecutiveScrapesRegion).KeyPrefix,
+		"AWS/RDS", sharedClusterMetric.Name, sharedClusterDimensions, sharedClusterMetric.Statistics[0],
+	)
+	factory := &windowRecordingFactory{sharedClusterFactory: sharedClusterFactory{accountID: consecutiveScrapesAccount}}
+
+	for _, sinceLastScrape := range []time.Duration{0, 5 * time.Minute, 25 * time.Minute, 5 * time.Minute} {
+		if entry, ok := cache.Get(key); ok {
+			entry.LastTimestamp = entry.LastTimestamp.Add(-sinceLastScrape)
+			cache.Set(key, entry, time.Hour)
+		}
+		job.ScrapeAwsData(
+			context.Background(),
+			promslog.NewNopLogger(),
+			jobsCfg,
+			factory,
+			500,
+			cloudwatch.ConcurrencyConfig{SingleLimit: 1, ListMetrics: 1, GetMetricData: 1, GetMetricStatistics: 1},
+			nil,
+			1,
+			nil,
+			cache,
+			cachingConfig,
+		)
+	}
+	return factory.windows
+}
+
+// windowRecordingFactory is sharedClusterFactory with a CloudWatch that records
+// how long each window it was asked for is, and answers with its newest minute.
+type windowRecordingFactory struct {
+	sharedClusterFactory
+	windows []time.Duration
+}
+
+func (f *windowRecordingFactory) GetCloudwatchClient(string, string, model.Role, cloudwatch.ConcurrencyConfig, *cloudwatch.GlobalRateLimiter) cloudwatch.Client {
+	return windowRecordingClient{factory: f}
+}
+
+type windowRecordingClient struct {
+	sharedClusterCloudwatchClient
+	factory *windowRecordingFactory
+}
+
+func (c windowRecordingClient) GetMetricData(_ context.Context, data []*model.CloudwatchData, _ string, start, end time.Time) []cloudwatch.MetricDataResult {
+	c.factory.windows = append(c.factory.windows, end.Sub(start))
+	return []cloudwatch.MetricDataResult{{
+		ID:         data[0].GetMetricDataProcessingParams.QueryID,
+		DataPoints: []cloudwatch.DataPoint{{Value: aws.Float64(42), Timestamp: end.Add(-time.Minute)}},
+	}}
+}
+
 var sharedClusterMetric = &model.MetricConfig{
 	Name:       "CPUUtilization",
 	Statistics: []string{"Average"},
@@ -173,14 +269,16 @@ func (c sharedClusterTaggingClient) GetResources(context.Context, model.Discover
 
 type sharedClusterCloudwatchClient struct{ sample time.Time }
 
+var sharedClusterDimensions = []model.Dimension{
+	{Name: "DBClusterIdentifier", Value: "cluster-a"},
+	{Name: "Role", Value: "WRITER"},
+}
+
 func (c sharedClusterCloudwatchClient) ListMetrics(_ context.Context, _ string, metric *model.MetricConfig, _ bool, fn func(page []*model.Metric)) error {
 	fn([]*model.Metric{{
 		MetricName: metric.Name,
 		Namespace:  "AWS/RDS",
-		Dimensions: []model.Dimension{
-			{Name: "DBClusterIdentifier", Value: "cluster-a"},
-			{Name: "Role", Value: "WRITER"},
-		},
+		Dimensions: sharedClusterDimensions,
 	}})
 	return nil
 }
