@@ -190,7 +190,8 @@ func TestCachingProcessor_ColdStartLookbackWidensTheSharedCallButNotWhatCachedSe
 // The catch-up after an empty cold start starts from the cold-start window, so with
 // a lookback it reaches back for the whole wider window.
 func TestCachingProcessor_EmptyColdStartWithLookbackCatchesUpNextScrape(t *testing.T) {
-	for _, period := range []int64{60, 300, 3600} {
+	// Periods in a cold start with the lookback: one, plus enough to cover it.
+	for period, wantPeriods := range map[int64]int64{60: 6, 300: 2, 3600: 2} {
 		t.Run(time.Duration(period*int64(time.Second)).String(), func(t *testing.T) {
 			cache := NewTimeseriesCache()
 			defer cache.Stop()
@@ -202,6 +203,8 @@ func TestCachingProcessor_EmptyColdStartWithLookbackCatchesUpNextScrape(t *testi
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			assert.Empty(t, results[0].GetMetricDataResult.DataPoints)
+			require.Len(t, client.calls, 1)
+			assert.Equal(t, time.Duration(wantPeriods*period)*time.Second, client.calls[0].end.Sub(client.calls[0].start))
 
 			// Every period the cold start asked for is published by the next scrape.
 			client.empty = false
@@ -209,6 +212,8 @@ func TestCachingProcessor_EmptyColdStartWithLookbackCatchesUpNextScrape(t *testi
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			require.Len(t, client.calls, 2)
+			// Another cold start would ask for the same periods; only the catch-up has no delay.
+			assert.Zero(t, client.calls[1].delay)
 
 			periodDuration := time.Duration(period) * time.Second
 			delivered := timestamps(results[0])
