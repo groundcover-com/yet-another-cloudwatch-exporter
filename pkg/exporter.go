@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	prom "github.com/prometheus/common/model"
@@ -203,6 +204,19 @@ func WithCacheMaxPeriods(n int64) OptionsFunc {
 			return fmt.Errorf("CacheMaxPeriods must be a positive value")
 		}
 		o.cachingProcessorCfg.MaxPeriods = n
+		return nil
+	}
+}
+
+// WithCacheColdStartLookback sets how much further back than CacheMinPeriods a cold
+// start looks, rounded up to whole periods of each metric. For example, 5 minutes adds
+// five periods to a 60s metric and one period to a 300s or a 3600s metric. Default is 0.
+func WithCacheColdStartLookback(d time.Duration) OptionsFunc {
+	return func(o *options) error {
+		if d < 0 {
+			return fmt.Errorf("CacheColdStartLookback must not be negative")
+		}
+		o.cachingProcessorCfg.ColdStartLookback = d
 		return nil
 	}
 }
